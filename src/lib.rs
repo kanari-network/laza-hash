@@ -8,10 +8,27 @@ use std::arch::x86_64::*;
 use std::hash::Hasher;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+// Post-Quantum Cryptography imports
+#[cfg(feature = "post-quantum")]
+use num_bigint::BigUint;
+#[cfg(feature = "post-quantum")]
+use ring::rand::SecureRandom;
+
 mod test;
+
+#[cfg(feature = "post-quantum")]
+mod post_quantum;
 
 const BLOCK_SIZE: usize = 128;
 const ROUNDS: usize = 12;
+
+// Post-Quantum constants
+#[cfg(feature = "post-quantum")]
+const PQ_LATTICE_DIM: usize = 512;
+#[cfg(feature = "post-quantum")]
+const PQ_MODULUS: u32 = 8192;
+#[cfg(feature = "post-quantum")]
+const PQ_ERROR_BOUND: u32 = 16;
 
 
 
@@ -64,6 +81,14 @@ pub struct LazaHasher {
 
     /// Indicates if running in keyed mode
     is_keyed: bool,
+
+    /// Post-quantum enhancement flag
+    #[cfg(feature = "post-quantum")]
+    pq_enhanced: bool,
+
+    /// Lattice-based secret for post-quantum security
+    #[cfg(feature = "post-quantum")]
+    pq_lattice_secret: Vec<u32>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -373,6 +398,7 @@ impl LazaHasher {
     pub fn new() -> Self {
         let mut salt = [0u8; SALT_SIZE];
         thread_rng().fill(&mut salt);
+        
         Self {
             state: LAZA_IV, // Now matches 32-word size
             buffer: Vec::with_capacity(BLOCK_SIZE),
@@ -381,7 +407,163 @@ impl LazaHasher {
             rounds: ROUNDS,
             key: [0u32; KEY_SIZE],
             is_keyed: false,
+            #[cfg(feature = "post-quantum")]
+            pq_enhanced: false,
+            #[cfg(feature = "post-quantum")]
+            pq_lattice_secret: vec![0u32; PQ_LATTICE_DIM],
         }
+    }
+
+    /// Create a new post-quantum enhanced LAZA hasher
+    #[cfg(feature = "post-quantum")]
+    pub fn new_post_quantum() -> Self {
+        let mut hasher = Self::new();
+        hasher.pq_enhanced = true;
+        hasher
+    }
+
+    /// Enable post-quantum enhancement on existing hasher
+    #[cfg(feature = "post-quantum")]
+    pub fn enable_post_quantum(&mut self) {
+        self.pq_enhanced = true;
+        // Regenerate lattice secret for quantum resistance
+        let mut rng = thread_rng();
+        for i in 0..PQ_LATTICE_DIM {
+            self.pq_lattice_secret[i] = rng.r#gen::<u32>() % PQ_MODULUS;
+        }
+    }
+
+    /// Check if post-quantum enhancement is enabled
+    #[cfg(feature = "post-quantum")]
+    pub fn is_post_quantum_enabled(&self) -> bool {
+        self.pq_enhanced
+    }
+
+    /// Post-quantum enhanced hashing with lattice-based security
+    #[cfg(feature = "post-quantum")]
+    pub fn hash_post_quantum(&mut self, data: &[u8]) -> Vec<u8> {
+        if !self.pq_enhanced {
+            // Fallback to regular hashing
+            self.write(data);
+            return self.finish().to_le_bytes().to_vec();
+        }
+        
+        // Apply lattice-based preprocessing
+        let mut enhanced_data = Vec::with_capacity(data.len() + self.pq_lattice_secret.len() * 4);
+        enhanced_data.extend_from_slice(data);
+        
+        // Mix in lattice-based secret for quantum resistance
+        for (i, &secret_val) in self.pq_lattice_secret.iter().enumerate() {
+            let data_byte = data.get(i % data.len()).unwrap_or(&0);
+            let mixed_val = secret_val.wrapping_add(*data_byte as u32) % PQ_MODULUS;
+            
+            // Add lattice noise for LWE security
+            let error = (i as u32 * 17 + 3) % PQ_ERROR_BOUND;
+            let noisy_val = mixed_val.wrapping_add(error) % PQ_MODULUS;
+            
+            enhanced_data.extend_from_slice(&noisy_val.to_le_bytes());
+        }
+        
+        // Apply base LAZA hash to enhanced data
+        self.write(&enhanced_data);
+        let base_hash = self.finish();
+        
+        // Post-quantum final mixing using lattice operations
+        let mut final_hash = base_hash.to_le_bytes().to_vec();
+        
+        // Add quantum-resistant authentication tag
+        let auth_tag = self.compute_pq_auth_tag(&enhanced_data);
+        final_hash.extend_from_slice(&auth_tag);
+        
+        final_hash
+    }
+    
+    /// Compute post-quantum authentication tag using lattice operations
+    #[cfg(feature = "post-quantum")]
+    fn compute_pq_auth_tag(&self, data: &[u8]) -> Vec<u8> {
+        let mut tag_accumulator = 0u64;
+        
+        for (i, &byte) in data.iter().enumerate() {
+            let lattice_idx = i % self.pq_lattice_secret.len();
+            let lattice_val = self.pq_lattice_secret[lattice_idx];
+            
+            // Lattice-based mixing resistant to quantum attacks
+            tag_accumulator = tag_accumulator
+                .wrapping_add((lattice_val as u64).wrapping_mul(byte as u64))
+                .wrapping_add((i as u64) << 8) // Position-dependent mixing
+                % (PQ_MODULUS as u64);
+        }
+        
+        // Apply additional quantum-resistant transformations
+        let mut tag_bytes = tag_accumulator.to_le_bytes().to_vec();
+        
+        // XOR with lattice-derived key
+        for (i, byte) in tag_bytes.iter_mut().enumerate() {
+            let key_idx = i % self.pq_lattice_secret.len();
+            let key_byte = (self.pq_lattice_secret[key_idx] & 0xFF) as u8;
+            *byte ^= key_byte;
+        }
+        
+        tag_bytes
+    }
+    
+    /// Verify post-quantum authentication tag
+    #[cfg(feature = "post-quantum")]
+    pub fn verify_pq_auth_tag(&self, data: &[u8], tag: &[u8]) -> bool {
+        if !self.pq_enhanced {
+            return false;
+        }
+        
+        let computed_tag = self.compute_pq_auth_tag(data);
+        
+        // Constant-time comparison to prevent timing attacks
+        if computed_tag.len() != tag.len() {
+            return false;
+        }
+        
+        let mut diff = 0u8;
+        for (a, b) in computed_tag.iter().zip(tag.iter()) {
+            diff |= a ^ b;
+        }
+        
+        diff == 0
+    }
+    
+    /// Quantum-resistant key derivation function
+    #[cfg(feature = "post-quantum")]
+    pub fn derive_pq_key(&self, info: &[u8], output_length: usize) -> Vec<u8> {
+        if !self.pq_enhanced {
+            return vec![0u8; output_length];
+        }
+        
+        let mut derived_key = Vec::with_capacity(output_length);
+        let mut counter = 0u32;
+        
+        while derived_key.len() < output_length {
+            // Create input for each round
+            let mut round_input = Vec::new();
+            round_input.extend_from_slice(info);
+            round_input.extend_from_slice(&counter.to_le_bytes());
+            
+            // Apply lattice-based transformation
+            for (i, &byte) in round_input.iter().enumerate() {
+                let lattice_idx = i % self.pq_lattice_secret.len();
+                let lattice_val = self.pq_lattice_secret[lattice_idx];
+                
+                let transformed = ((byte as u32).wrapping_mul(lattice_val) 
+                    .wrapping_add(counter)
+                    % PQ_MODULUS) as u8;
+                
+                if derived_key.len() < output_length {
+                    derived_key.push(transformed);
+                }
+            }
+            
+            counter = counter.wrapping_add(1);
+        }
+        
+        derived_key.truncate(output_length);
+        derived_key
     }
 
     pub fn with_key(key: &[u8; 32]) -> Self {

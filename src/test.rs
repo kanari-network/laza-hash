@@ -91,10 +91,11 @@ mod tests {
         let threads = thread::available_parallelism()
             .map(|p| p.get())
             .unwrap_or(1);
-        rayon::ThreadPoolBuilder::new()
+        
+        // Try to build global thread pool, but don't panic if already initialized
+        let _ = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
-            .build_global()
-            .unwrap();
+            .build_global();
 
         // Test parameters
         let sizes = [1, 16, 64, 256, 1024];
